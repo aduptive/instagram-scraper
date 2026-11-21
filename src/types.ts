@@ -37,7 +37,10 @@ export interface InstagramProfile {
   category: string | null;
 }
 
+export type FetchFunction = typeof fetch;
+
 export interface ScraperConfig {
+  fetch?: FetchFunction;
   maxRetries?: number;
   minDelay?: number;
   maxDelay?: number;
@@ -46,6 +49,7 @@ export interface ScraperConfig {
 }
 
 export interface GetPostsOptions {
+  includeMediaDetails?: boolean;
   signal?: AbortSignal;
   onProgress?: (progress: {
     fetched: number;
@@ -62,7 +66,16 @@ interface BaseResponse {
   statusCode?: number;
 }
 
+export interface ScrapeWarning {
+  postId: string;
+  shortcode: string;
+  code: string;
+  message: string;
+  statusCode?: number;
+}
+
 export interface ScraperResponse extends BaseResponse {
+  warnings?: ScrapeWarning[];
   username?: string;
   posts?: InstagramPost[];
 }
@@ -85,4 +98,7 @@ export type ErrorCode =
   | 'ABORTED'
   | 'ACCESS_DENIED'
   | 'SERVER_ERROR'
-  | 'INVALID_CONFIG';
+  | 'INVALID_CONFIG'
+  | 'AUTH_REQUIRED'
+  | 'HTTP_ERROR'
+  | 'UNKNOWN_ERROR';

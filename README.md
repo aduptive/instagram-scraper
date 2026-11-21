@@ -55,7 +55,7 @@ if (result.success && result.post) {
 
 ### Progress and cancellation
 
-`getPosts` waits 1-2s between posts, so longer runs take a while. You can watch progress and cancel mid-run:
+`getPosts` uses the configured delay between posts, so longer runs take a while. You can watch progress and cancel mid-run:
 
 ```typescript
 const controller = new AbortController();
@@ -69,6 +69,35 @@ const results = await scraper.getPosts('instagram', 12, {
 ```
 
 On failure or cancellation, `results.posts` still contains whatever was collected before it stopped (with `success: false` and `code: 'ABORTED'` when cancelled).
+
+Cancellation also interrupts delay and rate-limit waits. A custom transport must honor the supplied `AbortSignal`.
+
+### Control media detail requests
+
+By default, each post is enriched with an additional media request. To use only the data already returned in the profile feed:
+
+```typescript
+const result = await scraper.getPosts('instagram', 12, {
+  includeMediaDetails: false,
+});
+```
+
+This reduces requests and returns the media URLs available in the feed. Some video URLs or other media details may be unavailable.
+
+When enrichment encounters a recoverable failure, the available feed data is returned with a warning in `result.warnings`. Each warning identifies the post and includes `code`, `message`, and an HTTP status when available. Authentication requirements, access denial, rate limiting, and cancellation stop the collection and return a failure with any posts already collected.
+
+### Custom HTTP transport
+
+Pass a fetch-compatible function to configure HTTP behavior for an individual scraper. The default uses Node's native `fetch`.
+
+```typescript
+import { InstagramScraper, type FetchFunction } from '@aduptive/instagram-scraper';
+
+const applicationFetch: FetchFunction = (input, init) => fetch(input, init);
+const scraper = new InstagramScraper({ fetch: applicationFetch });
+```
+
+Applications can wrap this function to add request metrics or connect an external HTTP client. An adapter must return a standard `Response`, forward request headers, and respect `init.signal` for timeout and cancellation. Rate limiting and retries remain managed by the scraper. Configure any retries in the external client accordingly to avoid multiplying attempts.
 
 ## Config
 
@@ -86,7 +115,7 @@ const scraper = new InstagramScraper({
 
 Notes on how these behave:
 
-- `maxRetries` is the number of total attempts, and only transient errors (network, timeout, Instagram 5xx) are retried. A 429, 404 or 403 fails immediately, since retrying those just digs the hole deeper. A 200 with a non-JSON body (login wall, HTML error page) fails immediately too, as `PARSE_ERROR`.
+- `maxRetries` is the number of total attempts. Network, timeout, and server errors are retried. Authentication, access, rate-limit, and other non-transient HTTP errors fail immediately. Malformed JSON and unexpected response structures report `PARSE_ERROR`.
 - Getting rate limited (429) or blocked (403) mid-collection stops the run: `getPosts` returns `success: false` with the reason and whatever posts were collected so far. It never keeps hammering a blocked IP.
 - The rate limit is a sliding one-minute window over every request the scraper makes (profile + media), on top of the random min/max delay.
 
@@ -99,7 +128,8 @@ const results = await scraper.getPosts('someuser');
 if (!results.success) {
   // results.error is a message, results.code is one of:
   // RATE_LIMITED, PROFILE_NOT_FOUND, POST_NOT_FOUND, ACCESS_DENIED,
-  // TIMEOUT, ABORTED, NETWORK_ERROR, SERVER_ERROR
+  // AUTH_REQUIRED, HTTP_ERROR, PARSE_ERROR, INVALID_CONFIG,
+  // TIMEOUT, ABORTED, NETWORK_ERROR, SERVER_ERROR, UNKNOWN_ERROR
   console.error(results.code, results.error);
 }
 ```

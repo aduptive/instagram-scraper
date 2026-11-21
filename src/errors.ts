@@ -39,8 +39,13 @@ export class ScrapeError extends Error {
   /**
    * Error when parsing Instagram data
    */
-  static parseError(): ScrapeError {
-    return new ScrapeError('Failed to parse Instagram data', 'PARSE_ERROR');
+  static parseError(detail?: string): ScrapeError {
+    return new ScrapeError(
+      detail
+        ? `Invalid Instagram response: ${detail}`
+        : 'Failed to parse Instagram data',
+      'PARSE_ERROR'
+    );
   }
 
   /**
@@ -74,8 +79,20 @@ export class ScrapeError extends Error {
   /**
    * Instagram server error
    */
-  static serverError(): ScrapeError {
-    return new ScrapeError('Instagram server error', 'SERVER_ERROR', 500);
+  static serverError(statusCode = 500): ScrapeError {
+    return new ScrapeError(
+      'Instagram server error',
+      'SERVER_ERROR',
+      statusCode
+    );
+  }
+
+  static authRequired(statusCode?: number): ScrapeError {
+    return new ScrapeError(
+      'Instagram requires authentication',
+      'AUTH_REQUIRED',
+      statusCode
+    );
   }
 
   /**
