@@ -133,6 +133,8 @@ describe('Public API reliability', () => {
               taken_at: post.taken_at_timestamp,
               display_url: post.display_url,
               caption: { text: 'Example' },
+              like_count: 0,
+              comment_count: 0,
               ...(media as object),
             },
           ],
@@ -226,6 +228,86 @@ describe('Public API reliability', () => {
     expect(result.post?.media_items[0].height).toBeUndefined();
   });
 
+  it('classifies an empty video list with a valid image as an image', async () => {
+    const fetch = jest.fn(async () =>
+      response({
+        items: [
+          {
+            ...post,
+            video_versions: [],
+            image_versions2: { candidates: [{ url: post.display_url }] },
+          },
+        ],
+      })
+    );
+    const result = await createScraper(fetch).getPost('ABC123');
+    expect(result.post).toMatchObject({ is_video: false, media_type: 'image' });
+    expect(result.post?.media_items[0].type).toBe('image');
+  });
+
+  it('rejects malformed flags on carousel children', async () => {
+    const fetch = jest.fn(async () =>
+      response({
+        items: [
+          {
+            ...post,
+            __typename: 'GraphSidecar',
+            edge_sidecar_to_children: {
+              edges: [
+                { node: { display_url: post.display_url, is_video: 'false' } },
+              ],
+            },
+          },
+        ],
+      })
+    );
+    expect(await createScraper(fetch).getPost('ABC123')).toMatchObject({
+      success: false,
+      code: 'PARSE_ERROR',
+    });
+  });
+
+  it.each([
+    ['feed', 'edge_liked_by'],
+    ['feed', 'edge_media_to_comment'],
+    ['media', 'like_count'],
+    ['media', 'comment_count'],
+  ])('rejects missing and invalid %s counter %s', async (format, field) => {
+    const valid: Record<string, unknown> =
+      format === 'feed'
+        ? { ...post }
+        : {
+            id: '123',
+            code: 'ABC123',
+            taken_at: post.taken_at_timestamp,
+            display_url: post.display_url,
+            like_count: 0,
+            comment_count: 0,
+          };
+    for (const value of [undefined, 'unavailable', -1]) {
+      const malformed = {
+        ...valid,
+        [field]:
+          format === 'feed' && value !== undefined ? { count: value } : value,
+      };
+      const fetch = jest.fn(async () => response({ items: [malformed] }));
+      expect(await createScraper(fetch).getPost('ABC123')).toMatchObject({
+        success: false,
+        code: 'PARSE_ERROR',
+      });
+    }
+  });
+
+  it('preserves observed zeroes when alternate counter fields exist', async () => {
+    const fetch = jest.fn(async () =>
+      response({ items: [{ ...post, like_count: 100, comment_count: 200 }] })
+    );
+    expect((await createScraper(fetch).getPost('ABC123')).post).toMatchObject({
+      likes: 0,
+      comments: 0,
+    });
+  });
+
   it.each([
     [401, 'AUTH_REQUIRED'],
     [400, 'HTTP_ERROR'],
@@ -249,6 +331,38 @@ describe('Public API reliability', () => {
       statusCode: 503,
     });
     expect(fetch).toHaveBeenCalledTimes(3);
+  });
+
+  it('does not interpret an HTML endpoint 404 as a missing profile', async () => {
+    const fetch = jest.fn(
+      async () =>
+        new Response('<html>Page Not Found</html>', {
+          status: 404,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        })
+    );
+    expect(await createScraper(fetch).getProfile('example')).toMatchObject({
+      success: false,
+      code: 'HTTP_ERROR',
+      statusCode: 404,
+    });
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not retry an HTML media endpoint 404 using the shortcode', async () => {
+    const fetch = jest.fn(
+      async () =>
+        new Response('<html>Page Not Found</html>', {
+          status: 404,
+          headers: { 'content-type': 'text/html' },
+        })
+    );
+    expect(await createScraper(fetch).getPost('ABC123')).toMatchObject({
+      success: false,
+      code: 'HTTP_ERROR',
+      statusCode: 404,
+    });
+    expect(fetch).toHaveBeenCalledTimes(1);
   });
 
   it.each([
@@ -326,6 +440,59 @@ describe('Public API reliability', () => {
     controller.abort();
     expect(await pending).toMatchObject({ success: false, code: 'ABORTED' });
     expect(fetch).not.toHaveBeenCalled();
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  it('cancels a retry delay without issuing the next attempt', async () => {
+    jest.useFakeTimers();
+    const fetch = jest.fn(async () => response({}, 503));
+    const controller = new AbortController();
+    const pending = createScraper(fetch, {
+      minDelay: 1000,
+      maxDelay: 1000,
+    }).getProfile('example', { signal: controller.signal });
+    await jest.advanceTimersByTimeAsync(1000);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    controller.abort();
+    expect(await pending).toMatchObject({ success: false, code: 'ABORTED' });
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  it('cancels between posts and preserves the completed post', async () => {
+    jest.useFakeTimers();
+    const second = { ...post, id: '124', shortcode: 'ABC124' };
+    const fetch = jest
+      .fn()
+      .mockImplementationOnce(async () =>
+        response({
+          data: {
+            user: {
+              ...user,
+              edge_owner_to_timeline_media: {
+                count: 2,
+                edges: [{ node: post }, { node: second }],
+              },
+            },
+          },
+        })
+      )
+      .mockImplementation(async () => response({ items: [post] }));
+    const controller = new AbortController();
+    const progress = jest.fn();
+    const pending = createScraper(fetch, {
+      minDelay: 1000,
+      maxDelay: 1000,
+    }).getPosts('example', 2, {
+      signal: controller.signal,
+      onProgress: progress,
+    });
+    await jest.advanceTimersByTimeAsync(2000);
+    expect(progress).toHaveBeenCalledTimes(1);
+    controller.abort();
+    const result = await pending;
+    expect(result).toMatchObject({ success: false, code: 'ABORTED' });
+    expect(result.posts).toHaveLength(1);
+    expect(fetch).toHaveBeenCalledTimes(2);
     expect(jest.getTimerCount()).toBe(0);
   });
 

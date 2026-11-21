@@ -1,6 +1,6 @@
 # instagram-scraper
 
-Fetch public Instagram profiles, posts and media, no login required. TypeScript, zero dependencies (native fetch), built-in retries and rate limiting so you don't get your IP blocked in the first minute.
+Fetch public Instagram profiles, posts and media without supplying login credentials. TypeScript, zero dependencies (native fetch), built-in retries and rate limiting. Instagram may still reject requests or require authentication.
 
 Requires Node 18 or newer.
 
@@ -85,6 +85,8 @@ const result = await scraper.getPosts('instagram', 12, {
 This reduces requests and returns the media URLs available in the feed. Some video URLs or other media details may be unavailable.
 
 When enrichment encounters a recoverable failure, the available feed data is returned with a warning in `result.warnings`. Each warning identifies the post and includes `code`, `message`, and an HTTP status when available. Authentication requirements, access denial, rate limiting, and cancellation stop the collection and return a failure with any posts already collected.
+
+`success: true` means the requested operation completed with validated data. Check `warnings` for unavailable enrichment details. Profile follower, following, and post counts and post like/comment counts must be present and numeric. Missing or malformed counts produce `PARSE_ERROR`; observed zeroes remain zero. An HTML 404 page from a JSON endpoint reports `HTTP_ERROR`, because it cannot establish that a particular profile or post is missing.
 
 ### Custom HTTP transport
 
@@ -176,6 +178,10 @@ Running scrapes in parallel against Instagram is the fastest way to get rate lim
 - Node 18+ is now required (axios was replaced by native fetch).
 - `getPosts` on failure now also returns the partially collected `posts` (before, `posts` was absent on failure).
 - Everything else is backwards compatible; `getProfile`, `getPost`, `signal` and `onProgress` are new.
+
+## Development checks
+
+Run `npm run lint`, `npm test -- --runInBand`, and `npm run test:package` after installing dependencies. The package check validates the installed archive and its TypeScript declarations. See the [validation record](docs/validation.md) for live observations and pending compatibility checks.
 
 ## License
 

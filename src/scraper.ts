@@ -249,7 +249,15 @@ export class InstagramScraper {
       });
 
       if (!response.ok) {
-        const error = this.statusToError(response.status, notFound);
+        const contentType = response.headers?.get('content-type') ?? '';
+        const error =
+          response.status === 404 && contentType.includes('text/html')
+            ? new ScrapeError(
+                'Instagram returned an HTML page for a JSON endpoint',
+                'HTTP_ERROR',
+                response.status
+              )
+            : this.statusToError(response.status, notFound);
         // Release the connection before a retry or returning an HTTP error.
         await response.body?.cancel().catch(() => undefined);
         throw error;
@@ -434,6 +442,11 @@ export class InstagramScraper {
     if (post.is_video != null && typeof post.is_video !== 'boolean') {
       throw ScrapeError.parseError('invalid video flag');
     }
+    if (post.video_versions != null && !Array.isArray(post.video_versions)) {
+      throw ScrapeError.parseError('invalid video versions');
+    }
+    const isVideo =
+      post.is_video === true || (post.video_versions?.length ?? 0) > 0;
     const shortcode = post.code || post.shortcode;
     const sidecarChildren = post.edge_sidecar_to_children?.edges;
     if (sidecarChildren != null && !Array.isArray(sidecarChildren)) {
@@ -443,7 +456,7 @@ export class InstagramScraper {
     // Classify from the post's structural fields, not from how many media
     // items enrichment happened to return.
     let mediaType: 'image' | 'video' | 'carousel' = 'image';
-    if (post.is_video || post.video_versions) {
+    if (isVideo) {
       mediaType = 'video';
     } else if (
       post.__typename === 'GraphSidecar' ||
@@ -460,16 +473,21 @@ export class InstagramScraper {
       // 'video' only when there is an actual video URL — a video post whose
       // feed data carries just display_url gets its cover as a thumbnail,
       // never a fake video_url.
-      const feedItem = (node: any): MediaItem => ({
-        url: node.video_url || node.display_url,
-        type: node.video_url
-          ? ('video' as const)
-          : node.is_video
-            ? ('thumbnail' as const)
-            : ('image' as const),
-        width: node.dimensions?.width ?? undefined,
-        height: node.dimensions?.height ?? undefined,
-      });
+      const feedItem = (node: any): MediaItem => {
+        if (node.is_video != null && typeof node.is_video !== 'boolean') {
+          throw ScrapeError.parseError('invalid video flag');
+        }
+        return {
+          url: node.video_url || node.display_url,
+          type: node.video_url
+            ? 'video'
+            : node.is_video === true
+              ? 'thumbnail'
+              : 'image',
+          width: node.dimensions?.width ?? undefined,
+          height: node.dimensions?.height ?? undefined,
+        };
+      };
 
       if (sidecarChildren?.length) {
         mediaItems = sidecarChildren.map((edge: any) => {
@@ -493,9 +511,9 @@ export class InstagramScraper {
         post.edge_media_to_caption?.edges?.[0]?.node?.text ||
         post.caption?.text ||
         '',
-      likes: post.edge_liked_by?.count ?? post.like_count ?? 0,
-      comments: post.edge_media_to_comment?.count ?? post.comment_count ?? 0,
-      is_video: Boolean(post.is_video || post.video_versions),
+      likes: post.edge_liked_by?.count ?? post.like_count,
+      comments: post.edge_media_to_comment?.count ?? post.comment_count,
+      is_video: isVideo,
       url: `https://www.instagram.com/p/${shortcode}/`,
       media_type: mediaType,
       media_items: mediaItems,

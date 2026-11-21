@@ -13,6 +13,7 @@
     "build": "tsc",
     "clean": "rimraf dist",
     "test": "jest",
+    "test:package": "npm run build && node scripts/check-package.cjs",
     "lint": "eslint . --ext .ts",
     "prepare": "npm run clean && npm run build",
     "prepublishOnly": "npm test && npm run lint",
