@@ -1,4 +1,5 @@
 import { promises as fs } from 'fs';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { DEFAULT_CONFIG, MOBILE_USER_AGENTS } from './constants';
 import { ScrapeError } from './errors';
 import type {
@@ -131,27 +132,25 @@ export class InstagramScraper {
     };
   }
 
-  private delay(
+  private async delay(
     signal?: AbortSignal,
     min: number = this.config.minDelay,
     max: number = this.config.maxDelay
   ): Promise<void> {
     if (signal?.aborted) {
-      return Promise.reject(new ScrapeError('Request aborted', 'ABORTED'));
+      throw new ScrapeError('Request aborted', 'ABORTED');
     }
     const time = Math.floor(Math.random() * (max - min + 1) + min);
-    return new Promise((resolve, reject) => {
-      const onAbort = () => {
-        clearTimeout(timer);
-        signal?.removeEventListener('abort', onAbort);
-        reject(new ScrapeError('Request aborted', 'ABORTED'));
-      };
-      const timer = setTimeout(() => {
-        signal?.removeEventListener('abort', onAbort);
-        resolve();
-      }, time);
-      signal?.addEventListener('abort', onAbort, { once: true });
-    });
+    try {
+      // node:timers/promises still cancels when another abort listener
+      // calls stopImmediatePropagation(); a plain addEventListener does not.
+      await sleep(time, undefined, { signal });
+    } catch (error) {
+      if (signal?.aborted) {
+        throw new ScrapeError('Request aborted', 'ABORTED');
+      }
+      throw error;
+    }
   }
 
   private async throttle(signal?: AbortSignal): Promise<void> {

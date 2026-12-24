@@ -142,3 +142,5 @@ coverage/
 // .npmignore
 coverage/
 package-lock.json
+
+/tmp/
