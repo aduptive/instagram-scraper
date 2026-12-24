@@ -1,3 +1,6 @@
+jest.mock('node:timers/promises', () => ({
+  setTimeout: jest.requireActual('./fake-sleep').fakeSleep,
+}));
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { InstagramScraper } from '../src';
@@ -320,9 +323,9 @@ describe('InstagramScraper', () => {
     expect(() => new InstagramScraper({ rateLimitPerMinute: 0 })).toThrow(
       'Invalid configuration'
     );
-    expect(() => new InstagramScraper({ minDelay: 500, maxDelay: 100 })).toThrow(
-      'Invalid configuration'
-    );
+    expect(
+      () => new InstagramScraper({ minDelay: 500, maxDelay: 100 })
+    ).toThrow('Invalid configuration');
   });
 
   it('should ignore explicitly undefined config values', () => {

@@ -1,3 +1,6 @@
+jest.mock('node:timers/promises', () => ({
+  setTimeout: jest.requireActual('./fake-sleep').fakeSleep,
+}));
 import { InstagramScraper, VERSION } from '../src';
 import type { FetchFunction } from '../src';
 import { readFileSync } from 'fs';
