@@ -1,4 +1,5 @@
 import { promises as fs } from 'fs';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { DEFAULT_CONFIG, MOBILE_USER_AGENTS } from './constants';
 import { ScrapeError } from './errors';
 import type {
@@ -92,15 +93,23 @@ export class InstagramScraper {
     };
   }
 
-  private delay(
+  private async delay(
+    signal?: AbortSignal,
     min: number = this.config.minDelay,
     max: number = this.config.maxDelay
   ): Promise<void> {
     const time = Math.floor(Math.random() * (max - min + 1) + min);
-    return new Promise((resolve) => setTimeout(resolve, time));
+    try {
+      await sleep(time, undefined, { signal });
+    } catch (error) {
+      if (signal?.aborted) {
+        throw new ScrapeError('Request aborted', 'ABORTED');
+      }
+      throw error;
+    }
   }
 
-  private async throttle(): Promise<void> {
+  private async throttle(signal?: AbortSignal): Promise<void> {
     const windowMs = 60000;
     // Loop instead of a single wait: concurrent callers waking up together
     // must re-check the window or they all slip in at once.
@@ -111,7 +120,7 @@ export class InstagramScraper {
         break;
       }
       const waitMs = windowMs - (now - this.requestTimes[0]);
-      await new Promise((resolve) => setTimeout(resolve, waitMs));
+      await this.delay(signal, waitMs, waitMs);
     }
 
     this.requestTimes.push(Date.now());
@@ -146,7 +155,7 @@ export class InstagramScraper {
     if (signal?.aborted) {
       throw new ScrapeError('Request aborted', 'ABORTED');
     }
-    await this.throttle();
+    await this.throttle(signal);
     if (signal?.aborted) {
       throw new ScrapeError('Request aborted', 'ABORTED');
     }
@@ -212,7 +221,7 @@ export class InstagramScraper {
         ) {
           throw error;
         }
-        await this.delay();
+        await this.delay(signal);
       }
     }
   }
@@ -446,7 +455,7 @@ export class InstagramScraper {
         return { success: false, error: 'Username is required' };
       }
 
-      await this.delay();
+      await this.delay(options.signal);
       const user = await this.fetchProfileData(username, options.signal);
 
       const profile: InstagramProfile = {
@@ -485,7 +494,7 @@ export class InstagramScraper {
         return { success: false, error: 'Post URL or shortcode is required' };
       }
 
-      await this.delay();
+      await this.delay(options.signal);
       const item = await this.fetchPostItemWithFallback(
         shortcodeToMediaId(shortcode) ?? shortcode,
         shortcode,
@@ -524,7 +533,7 @@ export class InstagramScraper {
         return { success: false, error: 'limit must be a positive integer' };
       }
 
-      await this.delay();
+      await this.delay(options.signal);
       const user = await this.fetchProfileData(username, options.signal);
 
       const posts =
@@ -537,7 +546,7 @@ export class InstagramScraper {
         if (options.signal?.aborted) {
           throw new ScrapeError('Request aborted', 'ABORTED');
         }
-        await this.delay(1000, 2000);
+        await this.delay(options.signal, 1000, 2000);
         const processedPost = await this.processPost(post, options.signal);
         processedPosts.push(processedPost);
         options.onProgress?.({

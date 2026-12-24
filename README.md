@@ -68,7 +68,7 @@ const results = await scraper.getPosts('instagram', 12, {
 });
 ```
 
-On failure or cancellation, `results.posts` still contains whatever was collected before it stopped (with `success: false` and `code: 'ABORTED'` when cancelled).
+On failure or cancellation, `results.posts` still contains whatever was collected before it stopped (with `success: false` and `code: 'ABORTED'` when cancelled). Cancellation also interrupts the initial delay, pauses between posts, retry delays and rate-limit waits.
 
 ## Config
 
