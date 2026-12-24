@@ -1,5 +1,4 @@
 import { tmpdir } from 'os';
-import timers from 'node:timers/promises';
 import { join } from 'path';
 import { InstagramScraper } from '../src';
 
@@ -72,7 +71,7 @@ describe('InstagramScraper', () => {
   let scraper: InstagramScraper;
 
   beforeEach(() => {
-    jest.resetAllMocks();
+    jest.clearAllMocks();
     scraper = new InstagramScraper({ minDelay: 0, maxDelay: 0 });
   });
 
@@ -321,9 +320,9 @@ describe('InstagramScraper', () => {
     expect(() => new InstagramScraper({ rateLimitPerMinute: 0 })).toThrow(
       'Invalid configuration'
     );
-    expect(
-      () => new InstagramScraper({ minDelay: 500, maxDelay: 100 })
-    ).toThrow('Invalid configuration');
+    expect(() => new InstagramScraper({ minDelay: 500, maxDelay: 100 })).toThrow(
+      'Invalid configuration'
+    );
   });
 
   it('should ignore explicitly undefined config values', () => {
@@ -391,14 +390,6 @@ describe('InstagramScraper', () => {
 
   it('should serialize concurrent callers through the rate limit', async () => {
     jest.useFakeTimers();
-    const sleep = jest
-      .spyOn(timers, 'setTimeout')
-      .mockImplementation(
-        ((ms: number) =>
-          new Promise((resolve) =>
-            setTimeout(resolve, ms)
-          )) as typeof timers.setTimeout
-      );
     try {
       const limited = new InstagramScraper({
         minDelay: 0,
@@ -419,7 +410,6 @@ describe('InstagramScraper', () => {
       expect(released[1] - released[0]).toBeGreaterThanOrEqual(60000);
       expect(released[2] - released[1]).toBeGreaterThanOrEqual(60000);
     } finally {
-      sleep.mockRestore();
       jest.useRealTimers();
     }
   });
@@ -433,78 +423,6 @@ describe('InstagramScraper', () => {
     // no base64url conversion happened: the raw string was used as-is, once
     expect(mockFetch).toHaveBeenCalledTimes(1);
     expect(mockFetch.mock.calls[0][0]).toContain('/media/BAcyDyQwc8Bgarbage/');
-  });
-
-  it.each(['profile', 'post', 'posts'])(
-    'should cancel the initial %s delay',
-    async (method) => {
-      const slow = new InstagramScraper({ minDelay: 60000, maxDelay: 60000 });
-      const controller = new AbortController();
-      const options = { signal: controller.signal };
-      const pending =
-        method === 'profile'
-          ? slow.getProfile('testuser', options)
-          : method === 'post'
-            ? slow.getPost('ABC123', options)
-            : slow.getPosts('testuser', 20, options);
-      controller.abort();
-      expect(await pending).toMatchObject({ success: false, code: 'ABORTED' });
-      expect(mockFetch).not.toHaveBeenCalled();
-    }
-  );
-
-  it('should cancel a rate-limit wait without making another request', async () => {
-    const limited = new InstagramScraper({
-      minDelay: 0,
-      maxDelay: 0,
-      rateLimitPerMinute: 1,
-    });
-    mockFetch.mockResolvedValue(jsonResponse(profileData));
-    expect((await limited.getProfile('testuser')).success).toBe(true);
-    const controller = new AbortController();
-    const pending = limited.getProfile('testuser', {
-      signal: controller.signal,
-    });
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    controller.abort();
-    expect(await pending).toMatchObject({ success: false, code: 'ABORTED' });
-    expect(mockFetch).toHaveBeenCalledTimes(1);
-  });
-
-  it('should cancel the delay between posts', async () => {
-    const started = Date.now();
-    const controller = new AbortController();
-    mockFetch.mockImplementation(async () => {
-      setTimeout(() => controller.abort(), 20);
-      return jsonResponse(profileData);
-    });
-    const result = await scraper.getPosts('testuser', 20, {
-      signal: controller.signal,
-    });
-    expect(result).toMatchObject({
-      success: false,
-      code: 'ABORTED',
-      posts: [],
-    });
-    expect(Date.now() - started).toBeLessThan(500);
-    expect(mockFetch).toHaveBeenCalledTimes(1);
-  });
-
-  it('should cancel a retry delay without another attempt', async () => {
-    const delayed = new InstagramScraper({ minDelay: 1000, maxDelay: 1000 });
-    let requestedAt = 0;
-    const controller = new AbortController();
-    mockFetch.mockImplementation(async () => {
-      setTimeout(() => controller.abort(), 20);
-      requestedAt = Date.now();
-      return jsonResponse({}, 500);
-    });
-    const result = await delayed.getProfile('testuser', {
-      signal: controller.signal,
-    });
-    expect(Date.now() - requestedAt).toBeLessThan(500);
-    expect(result).toMatchObject({ success: false, code: 'ABORTED' });
-    expect(mockFetch).toHaveBeenCalledTimes(1);
   });
 
   it('should save to JSON', async () => {

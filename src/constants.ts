@@ -6,7 +6,7 @@ export const MOBILE_USER_AGENTS = [
   'Mozilla/5.0 (Linux; Android 11; Pixel 5) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/97.0.4692.87 Mobile Safari/537.36 Instagram 217.0.0.27.359',
 ];
 
-export const DEFAULT_CONFIG: Required<ScraperConfig> = {
+export const DEFAULT_CONFIG: Required<Omit<ScraperConfig, 'fetch'>> = {
   maxRetries: 3,
   minDelay: 1000,
   maxDelay: 3000,

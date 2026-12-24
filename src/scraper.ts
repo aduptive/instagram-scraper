@@ -1,5 +1,4 @@
 import { promises as fs } from 'fs';
-import { setTimeout as sleep } from 'node:timers/promises';
 import { DEFAULT_CONFIG, MOBILE_USER_AGENTS } from './constants';
 import { ScrapeError } from './errors';
 import type {
@@ -11,6 +10,7 @@ import type {
   ProfileResponse,
   ScraperConfig,
   ScraperResponse,
+  ScrapeWarning,
 } from './types';
 
 const RETRIABLE = ['NETWORK_ERROR', 'TIMEOUT', 'SERVER_ERROR'];
@@ -42,8 +42,39 @@ function shortcodeToMediaId(shortcode: string): string | null {
   return id.toString();
 }
 
+function isRecord(value: unknown): value is Record<string, any> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function nonEmptyString(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
+function validNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0;
+}
+
+function normalizedId(value: unknown): string {
+  if (nonEmptyString(value)) return value;
+  if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) {
+    return String(value);
+  }
+  throw ScrapeError.parseError('invalid or missing id');
+}
+
+function validateMedia(media: MediaItem): void {
+  if (
+    !nonEmptyString(media.url) ||
+    (media.width != null && !validNumber(media.width)) ||
+    (media.height != null && !validNumber(media.height))
+  ) {
+    throw ScrapeError.parseError('invalid media fields');
+  }
+}
+
 export class InstagramScraper {
-  private readonly config: Required<ScraperConfig>;
+  private readonly config: Required<Omit<ScraperConfig, 'fetch'>> &
+    Pick<ScraperConfig, 'fetch'>;
   private requestTimes: number[] = [];
 
   constructor(config: Partial<ScraperConfig> = {}) {
@@ -51,6 +82,13 @@ export class InstagramScraper {
       Object.entries(config).filter(([, value]) => value !== undefined)
     ) as Partial<ScraperConfig>;
     this.config = { ...DEFAULT_CONFIG, ...cleaned };
+
+    if (
+      this.config.fetch !== undefined &&
+      typeof this.config.fetch !== 'function'
+    ) {
+      throw ScrapeError.invalidConfig('fetch must be a function');
+    }
 
     const { maxRetries, minDelay, maxDelay, timeout, rateLimitPerMinute } =
       this.config;
@@ -93,37 +131,45 @@ export class InstagramScraper {
     };
   }
 
-  private async delay(
+  private delay(
     signal?: AbortSignal,
     min: number = this.config.minDelay,
     max: number = this.config.maxDelay
   ): Promise<void> {
-    const time = Math.floor(Math.random() * (max - min + 1) + min);
-    try {
-      await sleep(time, undefined, { signal });
-    } catch (error) {
-      if (signal?.aborted) {
-        throw new ScrapeError('Request aborted', 'ABORTED');
-      }
-      throw error;
+    if (signal?.aborted) {
+      return Promise.reject(new ScrapeError('Request aborted', 'ABORTED'));
     }
+    const time = Math.floor(Math.random() * (max - min + 1) + min);
+    return new Promise((resolve, reject) => {
+      const onAbort = () => {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
+        reject(new ScrapeError('Request aborted', 'ABORTED'));
+      };
+      const timer = setTimeout(() => {
+        signal?.removeEventListener('abort', onAbort);
+        resolve();
+      }, time);
+      signal?.addEventListener('abort', onAbort, { once: true });
+    });
   }
 
   private async throttle(signal?: AbortSignal): Promise<void> {
     const windowMs = 60000;
-    // Loop instead of a single wait: concurrent callers waking up together
-    // must re-check the window or they all slip in at once.
+    // Recheck the window after waking so concurrent callers share the cap.
     for (;;) {
+      if (signal?.aborted) {
+        throw new ScrapeError('Request aborted', 'ABORTED');
+      }
       const now = Date.now();
       this.requestTimes = this.requestTimes.filter((t) => now - t < windowMs);
       if (this.requestTimes.length < this.config.rateLimitPerMinute) {
-        break;
+        this.requestTimes.push(now);
+        return;
       }
       const waitMs = windowMs - (now - this.requestTimes[0]);
       await this.delay(signal, waitMs, waitMs);
     }
-
-    this.requestTimes.push(Date.now());
   }
 
   private statusToError(
@@ -135,13 +181,43 @@ export class InstagramScraper {
         return ScrapeError.rateLimited();
       case 404:
         return notFound();
+      case 401:
+        return ScrapeError.authRequired(status);
       case 403:
         return ScrapeError.accessDenied();
       default:
         if (status >= 500) {
-          return ScrapeError.serverError();
+          return ScrapeError.serverError(status);
         }
-        return ScrapeError.networkError(`HTTP Error ${status}`);
+        return new ScrapeError(`HTTP Error ${status}`, 'HTTP_ERROR', status);
+    }
+  }
+
+  private validateResponse(data: unknown): void {
+    if (!isRecord(data)) {
+      throw ScrapeError.parseError('expected a JSON object');
+    }
+    const message =
+      typeof data.message === 'string' ? data.message.toLowerCase() : '';
+    if (data.require_login === true || message.includes('login_required')) {
+      throw ScrapeError.authRequired();
+    }
+    if (
+      data.challenge ||
+      data.checkpoint_url ||
+      /challenge_required|checkpoint_required/.test(message)
+    ) {
+      throw new ScrapeError('Instagram requires a challenge', 'ACCESS_DENIED');
+    }
+    if (
+      /rate_limit|too many requests|please wait a few minutes/.test(message)
+    ) {
+      throw new ScrapeError('Instagram rate limit exceeded', 'RATE_LIMITED');
+    }
+    if (data.status === 'fail' || data.status === 'error') {
+      throw ScrapeError.parseError(
+        'Instagram returned an unsuccessful response'
+      );
     }
   }
 
@@ -166,17 +242,37 @@ export class InstagramScraper {
     signal?.addEventListener('abort', onAbort, { once: true });
 
     try {
-      const response = await fetch(url, {
+      const fetchRequest = this.config.fetch ?? globalThis.fetch;
+      const response = await fetchRequest(url, {
         headers: this.getRandomHeaders(),
         signal: controller.signal,
       });
 
       if (!response.ok) {
-        throw this.statusToError(response.status, notFound);
+        const contentType = response.headers?.get('content-type') ?? '';
+        const error =
+          response.status === 404 && contentType.includes('text/html')
+            ? new ScrapeError(
+                'Instagram returned an HTML page for a JSON endpoint',
+                'HTTP_ERROR',
+                response.status
+              )
+            : this.statusToError(response.status, notFound);
+        // Release the connection before a retry or returning an HTTP error.
+        await response.body?.cancel().catch(() => undefined);
+        throw error;
       }
 
       try {
-        return await response.json();
+        const data: unknown = await response.json();
+        if (signal?.aborted) {
+          throw new ScrapeError('Request aborted', 'ABORTED');
+        }
+        if (controller.signal.aborted) {
+          throw ScrapeError.timeout();
+        }
+        this.validateResponse(data);
+        return data;
       } catch (error) {
         // Only a syntax error is a parse problem (HTML page, login wall,
         // format change) — not worth retrying. Aborts, timeouts and broken
@@ -187,6 +283,12 @@ export class InstagramScraper {
         throw error;
       }
     } catch (error) {
+      if (signal?.aborted) {
+        throw new ScrapeError('Request aborted', 'ABORTED');
+      }
+      if (controller.signal.aborted) {
+        throw ScrapeError.timeout();
+      }
       if (error instanceof ScrapeError) {
         throw error;
       }
@@ -227,46 +329,66 @@ export class InstagramScraper {
   }
 
   private extractMedia(item: any): MediaItem[] {
+    if (!isRecord(item)) {
+      throw ScrapeError.parseError('invalid media object');
+    }
+    if (item.video_versions != null && !Array.isArray(item.video_versions)) {
+      throw ScrapeError.parseError('invalid video versions');
+    }
+    const candidates = item.image_versions2?.candidates;
+    if (candidates != null && !Array.isArray(candidates)) {
+      throw ScrapeError.parseError('invalid image candidates');
+    }
     const mediaItems: MediaItem[] = [];
     const video = item.video_versions?.[0];
-    const image = item.image_versions2?.candidates?.[0];
-
+    const image = candidates?.[0];
     if (video) {
-      mediaItems.push({
-        url: video.url,
-        type: 'video',
-        width: video.width,
-        height: video.height,
-      });
-      if (image) {
-        mediaItems.push({
-          url: image.url,
-          type: 'thumbnail',
-          width: image.width,
-          height: image.height,
-        });
-      }
-    } else if (image) {
-      mediaItems.push({
-        url: image.url,
-        type: 'image',
-        width: image.width,
-        height: image.height,
-      });
+      mediaItems.push({ ...video, type: 'video' });
     }
-
-    return mediaItems;
+    if (image) {
+      mediaItems.push({ ...image, type: video ? 'thumbnail' : 'image' });
+    }
+    for (const media of mediaItems) {
+      validateMedia(media);
+    }
+    // Preserve only the documented fields from Instagram's media objects.
+    return mediaItems.map(({ url, type, width, height }) => ({
+      url,
+      type,
+      width: width ?? undefined,
+      height: height ?? undefined,
+    }));
   }
 
   private extractItemMedia(item: any): MediaItem[] {
-    if (!item.video_versions && item.carousel_media) {
-      const mediaItems: MediaItem[] = [];
-      for (const media of item.carousel_media) {
-        mediaItems.push(...this.extractMedia(media));
-      }
-      return mediaItems;
+    if (!isRecord(item)) {
+      throw ScrapeError.parseError('invalid media object');
     }
-    return this.extractMedia(item);
+    let mediaItems: MediaItem[];
+    if (item.carousel_media != null) {
+      if (
+        !Array.isArray(item.carousel_media) ||
+        item.carousel_media.length === 0
+      ) {
+        throw ScrapeError.parseError('invalid carousel media');
+      }
+      mediaItems = item.carousel_media.flatMap((media: unknown) => {
+        const items = this.extractMedia(media);
+        if (items.length === 0)
+          throw ScrapeError.parseError('missing carousel media');
+        return items;
+      });
+    } else {
+      mediaItems = this.extractMedia(item);
+    }
+    if (
+      mediaItems.length === 0 &&
+      !nonEmptyString(item.display_url) &&
+      !nonEmptyString(item.video_url)
+    ) {
+      throw ScrapeError.parseError('missing media');
+    }
+    return mediaItems;
   }
 
   private async fetchPostItem(
@@ -279,10 +401,18 @@ export class InstagramScraper {
       () =>
         new ScrapeError(`Post '${mediaId}' not found`, 'POST_NOT_FOUND', 404)
     );
-    return data?.items?.[0] ?? null;
+    if (!Array.isArray(data.items)) {
+      throw ScrapeError.parseError('expected a media items array');
+    }
+    const item = data.items[0];
+    if (item === undefined) return null;
+    if (!isRecord(item)) {
+      throw ScrapeError.parseError('expected a media object');
+    }
+    return item;
   }
 
-  // ponytail: try the numeric media id first (what the endpoint documents),
+  // Try the numeric media id first,
   // fall back to the shortcode once — drop the fallback after a live check
   // confirms which identifier Instagram actually accepts here.
   private async fetchPostItemWithFallback(
@@ -306,13 +436,27 @@ export class InstagramScraper {
   }
 
   private buildPost(post: any, mediaItems: MediaItem[]): InstagramPost {
+    if (!isRecord(post)) {
+      throw ScrapeError.parseError('expected a post object');
+    }
+    if (post.is_video != null && typeof post.is_video !== 'boolean') {
+      throw ScrapeError.parseError('invalid video flag');
+    }
+    if (post.video_versions != null && !Array.isArray(post.video_versions)) {
+      throw ScrapeError.parseError('invalid video versions');
+    }
+    const isVideo =
+      post.is_video === true || (post.video_versions?.length ?? 0) > 0;
     const shortcode = post.code || post.shortcode;
     const sidecarChildren = post.edge_sidecar_to_children?.edges;
+    if (sidecarChildren != null && !Array.isArray(sidecarChildren)) {
+      throw ScrapeError.parseError('invalid carousel entries');
+    }
 
     // Classify from the post's structural fields, not from how many media
     // items enrichment happened to return.
     let mediaType: 'image' | 'video' | 'carousel' = 'image';
-    if (post.is_video || post.video_versions) {
+    if (isVideo) {
       mediaType = 'video';
     } else if (
       post.__typename === 'GraphSidecar' ||
@@ -329,40 +473,47 @@ export class InstagramScraper {
       // 'video' only when there is an actual video URL — a video post whose
       // feed data carries just display_url gets its cover as a thumbnail,
       // never a fake video_url.
-      const feedItem = (node: any): MediaItem => ({
-        url: node.video_url || node.display_url,
-        type: node.video_url
-          ? ('video' as const)
-          : node.is_video
-            ? ('thumbnail' as const)
-            : ('image' as const),
-        width: node.dimensions?.width,
-        height: node.dimensions?.height,
-      });
+      const feedItem = (node: any): MediaItem => {
+        if (node.is_video != null && typeof node.is_video !== 'boolean') {
+          throw ScrapeError.parseError('invalid video flag');
+        }
+        return {
+          url: node.video_url || node.display_url,
+          type: node.video_url
+            ? 'video'
+            : node.is_video === true
+              ? 'thumbnail'
+              : 'image',
+          width: node.dimensions?.width ?? undefined,
+          height: node.dimensions?.height ?? undefined,
+        };
+      };
 
       if (sidecarChildren?.length) {
-        mediaItems = sidecarChildren
-          .map((edge: any) => edge.node)
-          .filter((node: any) => node?.display_url || node?.video_url)
-          .map(feedItem);
+        mediaItems = sidecarChildren.map((edge: any) => {
+          if (!isRecord(edge) || !isRecord(edge.node)) {
+            throw ScrapeError.parseError('invalid carousel entry');
+          }
+          return feedItem(edge.node);
+        });
       } else if (post.video_url || post.display_url) {
         mediaItems = [feedItem(post)];
       }
     }
 
     const processedPost: InstagramPost = {
-      id: post.id,
+      id: normalizedId(post.id),
       shortcode,
-      timestamp: post.taken_at_timestamp || post.taken_at,
+      timestamp: post.taken_at_timestamp ?? post.taken_at,
       display_url:
         post.display_url || post.image_versions2?.candidates?.[0]?.url,
       caption:
         post.edge_media_to_caption?.edges?.[0]?.node?.text ||
         post.caption?.text ||
         '',
-      likes: post.edge_liked_by?.count || post.like_count || 0,
-      comments: post.edge_media_to_comment?.count || post.comment_count || 0,
-      is_video: Boolean(post.is_video || post.video_versions),
+      likes: post.edge_liked_by?.count ?? post.like_count,
+      comments: post.edge_media_to_comment?.count ?? post.comment_count,
+      is_video: isVideo,
       url: `https://www.instagram.com/p/${shortcode}/`,
       media_type: mediaType,
       media_items: mediaItems,
@@ -382,12 +533,25 @@ export class InstagramScraper {
       }
     }
 
+    if (
+      !nonEmptyString(processedPost.shortcode) ||
+      !/^[A-Za-z0-9_-]+$/.test(processedPost.shortcode) ||
+      !nonEmptyString(processedPost.display_url) ||
+      !validNumber(processedPost.timestamp) ||
+      !validNumber(processedPost.likes) ||
+      !validNumber(processedPost.comments) ||
+      typeof processedPost.caption !== 'string'
+    ) {
+      throw ScrapeError.parseError('invalid post fields');
+    }
+    for (const media of processedPost.media_items) validateMedia(media);
     return processedPost;
   }
 
   private async processPost(
     post: any,
-    signal?: AbortSignal
+    signal: AbortSignal | undefined,
+    warnings: ScrapeWarning[]
   ): Promise<InstagramPost> {
     let mediaItems: MediaItem[] = [];
     try {
@@ -396,19 +560,28 @@ export class InstagramScraper {
         post.code || post.shortcode || null,
         signal
       );
-      if (item) {
-        mediaItems = this.extractItemMedia(item);
+      if (!item) {
+        throw new ScrapeError('Post media not found', 'POST_NOT_FOUND', 404);
       }
+      mediaItems = this.extractItemMedia(item);
     } catch (error) {
       if (
         ScrapeError.isScrapeError(error) &&
-        ['ABORTED', 'RATE_LIMITED', 'ACCESS_DENIED'].includes(error.code ?? '')
+        ['ABORTED', 'RATE_LIMITED', 'ACCESS_DENIED', 'AUTH_REQUIRED'].includes(
+          error.code ?? ''
+        )
       ) {
         // Being blocked mid-run must stop the collection, not be hidden.
         throw error;
       }
-      // Other enrichment failures are best-effort: the post is still useful
-      // without extra media (buildPost falls back to the feed's own media).
+      const failure = this.failure(error);
+      warnings.push({
+        postId: normalizedId(post.id),
+        shortcode: post.code || post.shortcode,
+        code: failure.code ?? 'UNKNOWN_ERROR',
+        message: failure.error,
+        statusCode: failure.statusCode,
+      });
     }
     return this.buildPost(post, mediaItems);
   }
@@ -439,11 +612,35 @@ export class InstagramScraper {
       () => ScrapeError.profileNotFound(username)
     );
 
-    if (!data?.data?.user) {
+    if (!isRecord(data.data)) {
+      throw ScrapeError.parseError('expected profile data');
+    }
+    if (data.data.user === null) {
       throw ScrapeError.profileNotFound(username);
     }
-
-    return data.data.user;
+    if (!isRecord(data.data.user) || !nonEmptyString(data.data.user.username)) {
+      throw ScrapeError.parseError('expected a profile with username and id');
+    }
+    const user = data.data.user;
+    normalizedId(user.id);
+    for (const key of [
+      'full_name',
+      'biography',
+      'external_url',
+      'profile_pic_url_hd',
+      'profile_pic_url',
+      'category_name',
+    ]) {
+      if (user[key] != null && typeof user[key] !== 'string') {
+        throw ScrapeError.parseError(`invalid profile field ${key}`);
+      }
+    }
+    for (const key of ['is_private', 'is_verified', 'is_business_account']) {
+      if (user[key] != null && typeof user[key] !== 'boolean') {
+        throw ScrapeError.parseError(`invalid profile field ${key}`);
+      }
+    }
+    return user;
   }
 
   public async getProfile(
@@ -458,8 +655,15 @@ export class InstagramScraper {
       await this.delay(options.signal);
       const user = await this.fetchProfileData(username, options.signal);
 
+      if (
+        !validNumber(user.edge_followed_by?.count) ||
+        !validNumber(user.edge_follow?.count) ||
+        !validNumber(user.edge_owner_to_timeline_media?.count)
+      ) {
+        throw ScrapeError.parseError('missing or invalid profile counters');
+      }
       const profile: InstagramProfile = {
-        id: user.id,
+        id: normalizedId(user.id),
         username: user.username,
         full_name: user.full_name || '',
         biography: user.biography || '',
@@ -524,6 +728,7 @@ export class InstagramScraper {
     options: GetPostsOptions = {}
   ): Promise<ScraperResponse> {
     const processedPosts: InstagramPost[] = [];
+    const warnings: ScrapeWarning[] = [];
 
     try {
       if (!username) {
@@ -536,18 +741,31 @@ export class InstagramScraper {
       await this.delay(options.signal);
       const user = await this.fetchProfileData(username, options.signal);
 
-      const posts =
-        user.edge_owner_to_timeline_media?.edges?.map(
-          (edge: any) => edge.node
-        ) || [];
-      const selected = posts.slice(0, limit);
+      const edges = user.edge_owner_to_timeline_media?.edges;
+      if (!Array.isArray(edges)) {
+        throw ScrapeError.parseError('expected a profile feed');
+      }
+      const selected = edges.slice(0, limit);
 
-      for (const post of selected) {
+      for (const edge of selected) {
+        if (!isRecord(edge) || !isRecord(edge.node)) {
+          throw ScrapeError.parseError('invalid feed entry');
+        }
+        const post = edge.node;
         if (options.signal?.aborted) {
           throw new ScrapeError('Request aborted', 'ABORTED');
         }
-        await this.delay(options.signal, 1000, 2000);
-        const processedPost = await this.processPost(post, options.signal);
+        // Validate the feed post before requesting optional details.
+        const feedPost = this.buildPost(post, []);
+        let processedPost = feedPost;
+        if (options.includeMediaDetails !== false) {
+          await this.delay(options.signal);
+          processedPost = await this.processPost(
+            post,
+            options.signal,
+            warnings
+          );
+        }
         processedPosts.push(processedPost);
         options.onProgress?.({
           fetched: processedPosts.length,
@@ -565,11 +783,17 @@ export class InstagramScraper {
         success: true,
         username,
         posts: processedPosts,
+        ...(warnings.length ? { warnings } : {}),
         scraped_at: new Date().toISOString(),
       };
     } catch (error) {
       // Return whatever was collected before the failure alongside the error.
-      return { ...this.failure(error), username, posts: processedPosts };
+      return {
+        ...this.failure(error),
+        username,
+        posts: processedPosts,
+        ...(warnings.length ? { warnings } : {}),
+      };
     }
   }
 
