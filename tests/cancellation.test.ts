@@ -26,25 +26,43 @@ describe('cancellation with real timers', () => {
     }
   );
 
-  // ponytail: Node's timers/promises resists stopImmediatePropagation only on
-  // newer runtimes (verified on 18.19+, absent on 18.13). Older 18.x behaves
-  // like the previous plain-listener delay, so the guarantee is skipped there.
-  const [major, minor] = process.versions.node.split('.').map(Number);
-  const resistsStopPropagation = major > 18 || (major === 18 && minor >= 19);
+  const stopPropagationOnAbort = () => {
+    const controller = new AbortController();
+    controller.signal.addEventListener('abort', (event) =>
+      event.stopImmediatePropagation()
+    );
+    return controller;
+  };
 
-  (resistsStopPropagation ? it : it.skip)(
-    'cancels even when an earlier abort listener stops propagation',
-    async () => {
-      const controller = new AbortController();
-      controller.signal.addEventListener('abort', (event) =>
-        event.stopImmediatePropagation()
-      );
-      const pending = slow().getProfile('testuser', {
-        signal: controller.signal,
-      });
-      setTimeout(() => controller.abort(), 10);
-      expect(await pending).toMatchObject({ success: false, code: 'ABORTED' });
-      expect(fetchFn).not.toHaveBeenCalled();
+  // Node's timers/promises resists stopImmediatePropagation only on some
+  // runtimes (e.g. 18.19, 20.11, 22; not 18.13 or 20.3). Probe the runtime and
+  // require the scraper to cancel at least as promptly as the platform allows.
+  const runtimeResists = async () => {
+    const { setTimeout: sleep } = jest.requireActual('node:timers/promises');
+    const controller = stopPropagationOnAbort();
+    const started = Date.now();
+    setTimeout(() => controller.abort(), 10);
+    await sleep(300, undefined, { signal: controller.signal }).catch(() => {});
+    return Date.now() - started < 200;
+  };
+
+  it('cancels promptly even when an earlier abort listener stops propagation', async () => {
+    const resists = await runtimeResists();
+    const controller = stopPropagationOnAbort();
+    const scraper = new InstagramScraper({
+      minDelay: 300,
+      maxDelay: 300,
+      fetch: fetchFn,
+    });
+    const started = Date.now();
+    const pending = scraper.getProfile('testuser', {
+      signal: controller.signal,
+    });
+    setTimeout(() => controller.abort(), 10);
+    expect(await pending).toMatchObject({ success: false, code: 'ABORTED' });
+    expect(fetchFn).not.toHaveBeenCalled();
+    if (resists) {
+      expect(Date.now() - started).toBeLessThan(200);
     }
-  );
+  });
 });
